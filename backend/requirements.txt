@@ -1,0 +1,30 @@
+# Web
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+
+# Database
+SQLAlchemy>=2.0.35
+# psycopg 3 with the pool extra — required by LangGraph's Postgres checkpointer.
+psycopg[binary,pool]>=3.2.0
+
+# Agent
+langgraph>=0.2.50
+langgraph-checkpoint-postgres>=2.0.0
+langchain-core>=0.3.0
+
+# LLM gateway. langchain-litellm is the standalone home of ChatLiteLLM /
+# ChatLiteLLMRouter; app.core.llm falls back to langchain_community if an older
+# layout is installed.
+litellm>=1.55.0
+langchain-litellm>=0.2.0
+
+# Guardrails
+nemoguardrails>=0.11.0
+
+# Observability
+langsmith>=0.1.140
+
+# Background Scheduler (For Phase 2: Follow-Up Engine)
+apscheduler>=3.10.0

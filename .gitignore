@@ -1,0 +1,17 @@
+# Secrets — never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Credentials / API key dumps
+credentials.json
+service-account*.json
+*.token
+
+# IDE / OS (may contain cached secrets)
+.idea/
+.vscode/
+.DS_Store

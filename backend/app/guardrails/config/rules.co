@@ -1,0 +1,10 @@
+# Off-scope service refusals are handled by the deterministic regex layer in
+# `app/guardrails/runner.py`, not by Colang flows here.
+#
+# Reason: NeMo matches `define user` intents via an embedding index (fastembed).
+# The phrase "ceiling mount" collides semantically with "mount a 55 inch tv",
+# so every TV-mounting question tripped `refuse ceilings`. A regex can't make
+# that mistake — it matches exact wording, and the refusals below are pinned to
+# the literal phrases customers actually use.
+#
+# See `runner._TOPICAL_REFUSALS` for the active rules and their reply copy.
