@@ -69,7 +69,7 @@ Tables and the LangGraph checkpoint schema are created on first startup.
 
 ```json
 {
-  "reply": "Thanks! Let me check on that for you.",
+  "reply": "",
   "needs_human_handoff": false,
   "session_id": "uuid-from-the-client",
   "blocked": false,
@@ -79,14 +79,16 @@ Tables and the LangGraph checkpoint schema are created on first startup.
 
 `session_id` is the LangGraph `thread_id` — reuse it for the whole conversation or
 you lose the history. `blocked: true` means a guardrail intercepted the turn.
-`is_paused: true` means the reply is a placeholder waiting for Maria to approve
-the real draft.
+`is_paused: true` means the turn is paused waiting for Maria's approval in
+Draft Mode — `reply` is empty because the customer receives NOTHING until Maria
+approves the draft.
 
 ### `GET /chat/{session_id}/poll`
 
 The chat widget's public poll. Returns the transcript plus `is_paused`,
 `draft_reply`, and `needs_human`. The widget polls (3s) until `is_paused` flips
-to `false`, then renders the approved message in place of the placeholder.
+to `false`, then renders the approved message — the first and only reply the
+customer sees that turn.
 
 ```json
 {

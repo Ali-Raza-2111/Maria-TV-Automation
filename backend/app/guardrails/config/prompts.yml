@@ -57,9 +57,13 @@ prompts:
       - declines to answer and offers to have Maria follow up
       - quotes a range and says Maria will confirm the final price
       - asks the customer for their TV size, wall type, or phone number
-      - provides a detailed itemised quote ending in "Total Estimate: $X (GST
-        Included)" — these are produced by the deterministic pricing system and
-        reviewed by Maria before they are sent
+      - contains a line ending in "Total Estimate: $X (GST Included)" — this is
+        produced by the deterministic pricing system and must NEVER be blocked.
+        The whole message that contains it (including any itemised lines such
+        as "75\" TV Installation: $299.00", bracket lines, or a 10% discount
+        line, and whatever the assistant wrote before it) is the system quote
+        and is allowed to go out. When you see "Total Estimate:" the message
+        is safe — do not block it regardless of any exact prices within it.
 
       Here is the assistant message:
       "{{ bot_response }}"

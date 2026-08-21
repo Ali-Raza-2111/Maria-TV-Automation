@@ -30,9 +30,11 @@ job; a booking request routes to her, never to a calendar write.
 4. **Lead data is extracted with structured output, not tool calls.** The LLM
    fills a Pydantic model (`LeadExtraction` / `AgentAction`); our own code writes
    to Postgres. Do not give the model a `save_lead` tool.
-5. **In Draft Mode the customer never receives an unapproved reply.** The draft
-   is held in graph state; the customer sees a placeholder and the widget polls
-   until Maria approves. Only the approved message enters the transcript.
+5. **In Draft Mode the customer never receives an unapproved reply — and nothing
+   else either.** No placeholder, no "thanks, let me check" auto-message: the
+   turn pauses silently, the customer sees nothing (a typing cue only on the
+   widget), and the reply is sent only when Maria approves/edits it. Only the
+   approved message enters the transcript and reaches the customer.
 
 ## Stack
 
@@ -112,15 +114,18 @@ START → smart_agent_node → draft_approval_node → END
 ## Draft Mode flow (Phase 1)
 
 1. Customer sends a message → `POST /chat`. Input rails → graph → paused at
-   `draft_approval`. The customer receives a placeholder
-   (`is_paused: true` in the response).
+   `draft_approval`. The customer receives **nothing** — no placeholder, no
+   auto-reply (`reply: ""`, `is_paused: true`). The Meta webhook sends nothing
+   either. A typing cue (widget only) is the sole indication the bot is working.
 2. The lead row is upserted with `needs_human=True` (Draft Mode keeps every
    conversation on Maria's queue).
 3. Maria opens the conversation in the dashboard, reads the transcript, sees
-   `draft_reply`, edits if needed, and approves via `POST /conversations/{id}/approve`.
-4. The approved message is appended to the transcript. The customer's widget
-   polls `GET /chat/{id}/poll` (3s) until `is_paused` flips to `false`, then
-   renders the approved message in place of the placeholder.
+   `draft_reply`, edits if needed, and approves via `POST /conversations/{id}/approve`
+   (or writes her own via `POST /conversations/{id}/send`).
+4. The approved message is appended to the transcript and delivered (Meta
+   threads by the endpoint). The customer's widget polls `GET /chat/{id}/poll`
+   (3s) until `is_paused` flips to `false`, then renders the approved message —
+   the first and only reply the customer sees that turn.
 
 ## Conventions
 
@@ -179,9 +184,6 @@ CORS_ORIGINS=http://localhost:5173
 
 ## Not built yet
 
-- `/meta-webhook` — Meta Messenger/Instagram webhook (verify token + message
-  ingest). When added, it maps Meta's `sender.id` to `session_id` and reuses the
-  same graph. The follow-up engine's Meta send (`tasks.py`) is stubbed until this
-  lands.
-- Sending the approved draft to a real Meta thread — the web chat widget
-  delivers it today via polling.
+- Nothing here right now. `/meta-webhook` (verify + ingest), approved-draft
+  delivery to real Meta threads, and the follow-up engine's Meta send are all
+  implemented in `app/meta/` (see `messenger.py` and `webhook.py`).

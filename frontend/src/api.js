@@ -113,6 +113,23 @@ export async function approveDraft(sessionId, approvedMessage) {
 }
 
 /**
+ * Maria sends a message straight to a customer — approving an AI draft, or
+ * replying manually to any conversation (works even when not paused).
+ */
+export async function sendConversationMessage(sessionId, message) {
+  const res = await fetch(`${BASE_URL}/conversations/${sessionId}/send`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-dashboard-token': DASHBOARD_TOKEN
+    },
+    body: JSON.stringify({ message })
+  });
+  if (!res.ok) throw new Error('Failed to send message');
+  return res.json();
+}
+
+/**
  * Public poll for the chat widget. Returns the transcript plus whether the
  * conversation is paused waiting for Maria's draft approval.
  * @returns {Promise<{messages: Array<{role: string, content: string}>, is_paused: boolean, needs_human: boolean}>}

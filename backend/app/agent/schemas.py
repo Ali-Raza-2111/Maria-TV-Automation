@@ -5,7 +5,9 @@ from pydantic import BaseModel, Field
 
 
 class ChatRequest(BaseModel):
-    session_id: str
+    # Optional: embedded widgets (e.g. the Shopify chat popup) may not generate
+    # their own; the API assigns one and returns it in every response.
+    session_id: str | None = None
     message: str
 
 class ChatResponse(BaseModel):
@@ -36,10 +38,14 @@ class ConversationStats(BaseModel):
 
 class ConversationOut(BaseModel):
     session_id: str
+    full_name: str | None = None
     phone_number: str | None = None
+    suburb: str | None = None
     tv_sizes: list[int] | None = None
     needs_human: bool
     handled: bool
+    source: str = "web"
+    last_customer_message: str | None = None
     created_at: datetime | str | None = None
 
     model_config = {"from_attributes": True}
@@ -56,6 +62,8 @@ class TranscriptMessage(BaseModel):
 
 class TranscriptOut(BaseModel):
     session_id: str
+    full_name: str | None = None
+    source: str = "web"
     messages: list[TranscriptMessage]
     is_paused: bool = False
     draft_reply: str | None = None
@@ -63,6 +71,11 @@ class TranscriptOut(BaseModel):
 
 class HandledRequest(BaseModel):
     handled: bool
+
+class SendMessageRequest(BaseModel):
+    """A message Maria writes herself and sends straight to the customer —
+    either approving an AI draft or replying manually to any conversation."""
+    message: str
 
 class LeadOut(BaseModel):
     session_id: str

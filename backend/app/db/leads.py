@@ -97,6 +97,18 @@ def upsert_lead(
     finally:
         db.close()
 
+def get_lead(session_id: str) -> Lead | None:
+    """Fetch one lead row by session_id, or None. Used by the webhook path to
+    learn a lead's ``source`` so approved drafts go back to the right channel."""
+    db: Session = SessionLocal()
+    try:
+        return db.execute(
+            select(Lead).where(Lead.session_id == session_id)
+        ).scalar_one_or_none()
+    finally:
+        db.close()
+
+
 def list_leads(limit: int = 200) -> list[Lead]:
     """Newest activity first — what Maria's dashboard reads.
 

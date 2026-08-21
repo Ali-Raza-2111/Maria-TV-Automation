@@ -23,6 +23,7 @@ from typing import Any, TypeVar
 
 import litellm
 from litellm import Router
+from langsmith.run_helpers import traceable
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import settings
@@ -32,8 +33,10 @@ logger = logging.getLogger(__name__)
 # Router "model group" names. The graph refers to these, never to a concrete
 # provider/model string — that's what makes failover invisible upstream.
 CHAT_GROUP = "maria-chat"
+CHAT_FALLBACK_GROUP_2 = "maria-chat-fallback-2"
 CHAT_FALLBACK_GROUP = "maria-chat-fallback"
 EXTRACT_GROUP = "maria-extract"
+EXTRACT_FALLBACK_GROUP = "maria-extract-fallback"
 
 # Drop LiteLLM's provider-key preflight. It rejects a call when the key for the
 # *primary* model is missing, which defeats the point of having a fallback.
@@ -60,6 +63,12 @@ def get_router() -> Router:
             "litellm_params": {"model": settings.primary_model, **common},
         },
         {
+            # Second chat fallback: same provider as primary, so a single model
+            # outage (or model-level rate limit) stays inside Groq.
+            "model_name": CHAT_FALLBACK_GROUP_2,
+            "litellm_params": {"model": settings.secondary_fallback_model, **common},
+        },
+        {
             "model_name": CHAT_FALLBACK_GROUP,
             "litellm_params": {"model": settings.fallback_model, **common},
         },
@@ -69,12 +78,22 @@ def get_router() -> Router:
             "model_name": EXTRACT_GROUP,
             "litellm_params": {"model": settings.extraction_model, **common},
         },
+        {
+            "model_name": EXTRACT_FALLBACK_GROUP,
+            "litellm_params": {"model": settings.extraction_fallback_model, **common},
+        },
     ]
 
     return Router(
         model_list=model_list,
-        # Groq first; on rate limit, timeout, or error, retry on OpenAI.
-        fallbacks=[{CHAT_GROUP: [CHAT_FALLBACK_GROUP]}],
+        # Chat: primary -> gpt-oss-120b (Groq) -> OpenAI.
+        # Extraction: primary -> gpt-oss-120b (Groq) -> OpenAI. Extraction used
+        # to have no fallback at all, which is what turned a rate-limited model
+        # into the "ask the suburb again forever" loop.
+        fallbacks=[
+            {CHAT_GROUP: [CHAT_FALLBACK_GROUP_2, CHAT_FALLBACK_GROUP]},
+            {EXTRACT_GROUP: [EXTRACT_FALLBACK_GROUP, CHAT_FALLBACK_GROUP]},
+        ],
         num_retries=settings.max_retries,
         # Retry the *same* deployment on transient 429/5xx before failing the
         # group over. Without this a single blip burns the fallback.
@@ -123,6 +142,22 @@ async def extract_structured(
         elif isinstance(msg, dict):
             litellm_messages.append(msg) # Already a dict
 
+    return await _structured_extraction(schema, litellm_messages)
+
+
+@traceable(name="extract_structured", run_type="llm")
+async def _structured_extraction(
+    schema: type[T],
+    litellm_messages: list[dict[str, Any]],
+) -> T | None:
+    """One raw model call plus JSON validation.
+
+    Marked ``run_type="llm"`` so LangSmith shows it as a proper LLM span nested
+    under the node that called it. The raw ``Router.acompletion`` wouldn't trace
+    on its own — it's a bare LiteLLM call, not a LangChain runnable — so this is
+    where the observability is added. ``schema`` lands in the inputs, which is
+    what tells the two extraction calls (AgentAction vs LeadExtraction) apart.
+    """
     try:
         response = await get_router().acompletion(
             model=EXTRACT_GROUP,

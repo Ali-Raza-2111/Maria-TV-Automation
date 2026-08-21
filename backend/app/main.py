@@ -8,12 +8,15 @@ LangChain/LangGraph module is imported or tracing won't attach.
 from app.core.config import settings  # noqa: F401  (must be imported first)
 from app.scheduler.engine import start_scheduler, stop_scheduler
 import asyncio
+import json
 import logging
 import secrets
 from contextlib import asynccontextmanager
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel
@@ -28,13 +31,23 @@ from app.agent.schemas import (
     ConversationStats,
     HandledRequest,
     LeadOut,
+    SendMessageRequest,
     TranscriptMessage,
     TranscriptOut,
 )
 from app.db.database import init_db
-from app.db.leads import conversation_stats, list_leads, mark_handled, delete_all_leads, upsert_lead
+from app.db.leads import (
+    conversation_stats,
+    delete_all_leads,
+    get_lead,
+    list_leads,
+    mark_handled,
+    upsert_lead,
+)
 from app.db.messages import AGENT, CUSTOMER, add_message, list_messages
 from app.guardrails.runner import guardrails
+from app.meta.messenger import send_meta_message
+from app.meta.webhook import payload_from_body, process_meta_payload, validate_signature
 
 
 logging.basicConfig(
@@ -93,17 +106,12 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
-    allow_credentials=True,
+    # No cookies are used anywhere (dashboard auth is a header token), so
+    # credentials stay off and a wildcard origin is spec-clean for embeds.
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-def _last_ai_reply(messages: list) -> str:
-    for message in reversed(messages or []):
-        if isinstance(message, AIMessage):
-            return str(message.content)
-    return LLM_UNAVAILABLE_MESSAGE
 
 
 def _transcript_messages(snapshot) -> list[TranscriptMessage]:
@@ -150,6 +158,11 @@ async def chat(request: ChatRequest) -> ChatResponse:
     if graph is None:
         raise HTTPException(status_code=503, detail="Agent is still starting up.")
 
+    # Widgets that don't track their own conversation (the Shopify chat popup)
+    # get a server-side id; it's echoed back so they can keep using it.
+    if not request.session_id:
+        request.session_id = str(uuid4())
+
     # The customer said something — record it before anything can go wrong.
     await asyncio.to_thread(add_message, request.session_id, CUSTOMER, request.message)
 
@@ -174,7 +187,17 @@ async def chat(request: ChatRequest) -> ChatResponse:
         )
     # --- Graph ---
     # session_id is the thread_id; the checkpointer loads prior history from it.
-    config = {"configurable": {"thread_id": request.session_id}}
+    # The metadata rides through LangGraph into every node's LangSmith span, so
+    # a trace is searchable by session and by channel in one query.
+    config = {
+        "configurable": {"thread_id": request.session_id},
+        "metadata": {
+            "session_id": request.session_id,
+            "channel": "web",
+            "draft_mode": settings.draft_mode,
+        },
+        "tags": ["channel:web"],
+    }
     try:
         result = await graph.ainvoke(
             {"messages": [HumanMessage(content=request.message)], "session_id": request.session_id},
@@ -191,10 +214,12 @@ async def chat(request: ChatRequest) -> ChatResponse:
     current_state = await graph.aget_state(config)
     if current_state.next and "draft_approval" in current_state.next:
         logger.info("Draft mode paused for session %s", request.session_id)
-        # The reply is not stored yet — it only reaches the transcript once
-        # Maria approves it in the dashboard.
+        # Absolute silence until Maria approves. No placeholder text is sent —
+        # the customer sees nothing until the approved reply lands in the
+        # transcript (via /approve or /send). is_paused just tells the widget
+        # to keep polling.
         return ChatResponse(
-            reply="Thanks! Let me check on that for you.",
+            reply="",
             needs_human_handoff=False,
             session_id=request.session_id,
             blocked=False,
@@ -203,8 +228,19 @@ async def chat(request: ChatRequest) -> ChatResponse:
 
 
 
-    reply = _last_ai_reply(result.get("messages", []))
+    # Live mode: the node sets draft_reply to this turn's outbound text. An
+    # empty value means nothing should go out (an outage where the handoff
+    # notice was already delivered once) — return without a new bubble.
+    reply = (result.get("draft_reply") or "").strip()
     needs_human = bool(result.get("needs_human"))
+
+    if not reply:
+        return ChatResponse(
+            reply="",
+            needs_human_handoff=needs_human,
+            session_id=request.session_id,
+            blocked=False,
+        )
 
     # --- Output rails ---
     out_verdict = await guardrails.check_output(request.message, reply)
@@ -295,7 +331,8 @@ async def _transcript_out(session_id: str, *, not_found_on_empty: bool) -> Trans
 
     ``is_paused`` / ``draft_reply`` / ``needs_human`` come from graph state on a
     best-effort basis, so the transcript keeps working even if the checkpointer
-    is unavailable.
+    is unavailable. ``full_name`` / ``source`` come from the lead row so the
+    dashboard modal can show the customer's real name.
     """
     rows = await asyncio.to_thread(list_messages, session_id)
     if not rows:
@@ -303,9 +340,15 @@ async def _transcript_out(session_id: str, *, not_found_on_empty: bool) -> Trans
             raise HTTPException(status_code=404, detail="No conversation found.")
         return TranscriptOut(session_id=session_id, messages=[])
 
+    lead = await asyncio.to_thread(get_lead, session_id)
+    full_name = lead.full_name if lead is not None else None
+    source = lead.source if lead is not None else "web"
+
     is_paused, draft_reply, needs_human = await _draft_state(session_id)
     return TranscriptOut(
         session_id=session_id,
+        full_name=full_name,
+        source=source,
         messages=[TranscriptMessage(role=r.role, content=r.content) for r in rows],
         is_paused=is_paused,
         draft_reply=draft_reply,
@@ -355,30 +398,108 @@ async def approve_draft(session_id: str, request: ApproveDraftRequest) -> dict[s
     if graph is None:
         raise HTTPException(status_code=503, detail="Agent is still starting up.")
 
-    config = {"configurable": {"thread_id": session_id}}
-    
+    config = {
+        "configurable": {"thread_id": session_id},
+        "metadata": {
+            "session_id": session_id,
+            "channel": "dashboard",
+            "draft_mode": settings.draft_mode,
+        },
+        "tags": ["channel:dashboard"],
+    }
+
     # Check if it's actually waiting for approval
     current_state = await graph.aget_state(config)
     if not current_state.next or "draft_approval" not in current_state.next:
         raise HTTPException(status_code=400, detail="This conversation is not waiting for draft approval.")
 
+    # Blank approval = Maria rejected the draft. Resume (un-pause) the graph
+    # without sending anything to the customer.
+    approved_text = (request.approved_message or "").strip()
+    if not approved_text:
+        await graph.ainvoke(Command(resume={"approved_message": ""}), config=config)
+        logger.info("Draft rejected (blank approval) for session %s", session_id)
+        return {"status": "rejected", "session_id": session_id}
 
     try:
         # Command(resume=...) sends the payload back to the interrupt() inside draft_mode_node
         await graph.ainvoke(
-            Command(resume={"approved_message": request.approved_message}),
+            Command(resume={"approved_message": approved_text}),
             config=config
         )
         # The approved message is the reply that actually reaches the customer —
         # persist it to the durable transcript.
         await asyncio.to_thread(
-            add_message, session_id, AGENT, request.approved_message
+            add_message, session_id, AGENT, approved_text
         )
+
+        # Messenger / Instagram leads have no widget to poll, so the approved
+        # reply is delivered here, straight to the customer's Meta thread.
+        lead = await asyncio.to_thread(get_lead, session_id)
+        if lead is not None and lead.source == "meta":
+            await send_meta_message(session_id, approved_text)
+
         logger.info("Draft approved and resumed for session %s", session_id)
         return {"status": "approved", "session_id": session_id}
     except Exception:
         logger.exception("Failed to resume graph for session %s", session_id)
         raise HTTPException(status_code=500, detail="Failed to send approved message.")
+
+
+@app.post(
+    "/conversations/{session_id}/send",
+    dependencies=[Depends(require_dashboard_token)],
+)
+async def send_manual_message(
+    session_id: str, request: SendMessageRequest
+) -> dict[str, object]:
+    """Maria writes a message and sends it straight to the customer.
+
+    Unlike ``/approve`` this works on ANY conversation, paused or not. If the
+    graph is paused at draft_approval, Maria's message also becomes the approved
+    reply so the checkpoint un-pauses cleanly; otherwise the message is simply
+    delivered and recorded. This is Maria's own reply channel — the agent never
+    books appointments, and neither does this endpoint.
+    """
+    text = (request.message or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    graph = state["graph"]
+    if graph is None:
+        raise HTTPException(status_code=503, detail="Agent is still starting up.")
+
+    config = {
+        "configurable": {"thread_id": session_id},
+        "metadata": {
+            "session_id": session_id,
+            "channel": "dashboard",
+            "draft_mode": settings.draft_mode,
+        },
+        "tags": ["channel:dashboard"],
+    }
+
+    # If the graph is paused waiting on a draft, Maria's message becomes the
+    # approved reply — otherwise the interrupt would never clear.
+    try:
+        snapshot = await graph.aget_state(config)
+        if _is_paused_at_draft(snapshot):
+            await graph.ainvoke(
+                Command(resume={"approved_message": text}), config=config
+            )
+    except Exception:
+        # Even if the checkpointer is unwell, Maria's message must still go out.
+        logger.exception("Failed to resume graph for manual send session %s", session_id)
+
+    await asyncio.to_thread(add_message, session_id, AGENT, text)
+
+    # Meta leads have no widget to poll — deliver straight to the Messenger thread.
+    lead = await asyncio.to_thread(get_lead, session_id)
+    if lead is not None and lead.source == "meta":
+        await send_meta_message(session_id, text)
+
+    logger.info("Maria sent manual message to session %s", session_id)
+    return {"status": "sent", "session_id": session_id}
 
 
 @app.post(
@@ -406,6 +527,53 @@ async def clear_all_conversations() -> dict[str, str]:
     await asyncio.to_thread(delete_all_leads)
     return {"status": "ok"}
 
-# TODO(meta): /meta-webhook — GET for hub.challenge verification, POST for
-# message ingest. Maps Meta's sender.id to session_id and reuses this same
-# graph, so no agent changes are needed.
+# --- Meta Messenger / Instagram webhook ------------------------------------
+
+@app.get("/meta-webhook")
+async def meta_webhook_verify(
+    # Meta sends dotted query params: hub.mode / hub.verify_token / hub.challenge.
+    # FastAPI binds by Python param name, so each needs an explicit alias or the
+    # handshake params land as empty strings and every subscription fails.
+    hub_mode: str = Query(default="", alias="hub.mode"),
+    hub_verify_token: str = Query(default="", alias="hub.verify_token"),
+    hub_challenge: str = Query(default="", alias="hub.challenge"),
+) -> Response:
+    """The hub.challenge handshake Meta runs when you subscribe the webhook.
+
+    Meta calls this GET with three query params; we must echo ``hub.challenge``
+    back verbatim only when the verify token matches. A mismatch returns 403 so
+    a stranger can't subscribe their endpoint to Meta's traffic.
+    """
+    if hub_mode == "subscribe" and secrets.compare_digest(
+        hub_verify_token, settings.meta_verify_token
+    ):
+        return Response(content=hub_challenge, media_type="text/plain")
+    raise HTTPException(status_code=403, detail="Webhook verification failed.")
+
+
+@app.post("/meta-webhook")
+async def meta_webhook(request: Request) -> dict[str, str]:
+    """Ingest a Messenger/Instagram message and run it through the agent.
+
+    Maps Meta's ``sender.id`` to the LangGraph ``thread_id`` (one line of
+    translation) and reuses the exact same graph as ``/chat``, so Messenger and
+    web leads land in the same Postgres tables and Maria's dashboard needs no
+    changes. Replies reach the customer here in live mode; in draft mode they
+    go out from ``/approve`` once Maria approves.
+    """
+    raw = await request.body()
+    signature = request.headers.get("x-hub-signature-256")
+    if not validate_signature(raw, signature):
+        logger.warning("Rejected Meta webhook with invalid signature")
+        raise HTTPException(status_code=403, detail="Invalid webhook signature.")
+
+    payload = payload_from_body(raw)
+    if payload is None:
+        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+
+    graph = state["graph"]
+    if graph is None:
+        raise HTTPException(status_code=503, detail="Agent is still starting up.")
+
+    await process_meta_payload(payload, graph)
+    return {"status": "ok"}

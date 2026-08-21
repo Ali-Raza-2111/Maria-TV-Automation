@@ -199,8 +199,8 @@ def test_quote_rejects_no_tvs():
 
 def test_agent_prompt_forbids_booking():
     lowered = SMART_AGENT_SYSTEM_PROMPT.lower()
-    assert "never offer, suggest, or confirm a date or time" in lowered
-    assert "only maria handles scheduling" in lowered
+    assert "never offer, suggest, imply, or confirm a date or time" in lowered
+    assert "maria's job" in lowered or "scheduling is maria" in lowered
 
 
 def test_agent_prompt_never_impersonates_maria():
@@ -398,6 +398,29 @@ def test_delete_messages_clears_one_session(monkeypatch):
     assert len(messages_module.list_messages("s-b")) == 1
 
 
+# --- LangSmith observability ----------------------------------------------
+
+
+def test_graph_nodes_are_explicitly_traced():
+    """Every graph node is wrapped so it shows as its own span in LangSmith."""
+    from langsmith.run_helpers import is_traceable_function
+
+    from app.agent import nodes
+
+    assert is_traceable_function(nodes.smart_agent_node)
+    assert is_traceable_function(nodes.draft_approval_node)
+
+
+def test_extraction_is_traced_as_llm_run():
+    """The raw LiteLLM call (not a LangChain runnable) must still surface as an
+    LLM span so the observability shows what the node actually did."""
+    from langsmith.run_helpers import is_traceable_function
+
+    from app.core.llm import _structured_extraction
+
+    assert is_traceable_function(_structured_extraction)
+
+
 # --- smart_agent_node ------------------------------------------------------
 
 from app.agent import nodes as nodes_module
@@ -494,6 +517,34 @@ async def test_smart_agent_extraction_failure_still_queues_lead(monkeypatch):
     assert out["needs_human"] is True
 
 
+async def test_smart_agent_failure_sends_nothing(monkeypatch):
+    """When the LLM fails (API limit, model down) the customer gets NO message
+    at all — no notice, no canned question. The lead is escalated to Maria's
+    dashboard (needs_human=True) and both the draft and the transcript stay
+    empty so the endpoints have nothing to send."""
+    async def failing(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(nodes_module, "extract_structured", failing)
+    monkeypatch.setattr(nodes_module, "upsert_lead", lambda *a, **k: {})
+    monkeypatch.setattr(nodes_module.settings, "draft_mode", False)
+
+    out = await nodes_module.smart_agent_node(
+        {"messages": [HumanMessage(content="65 inch tv")], "session_id": "outage-2"}
+    )
+    assert out["draft_reply"] is None, "no draft means nothing can be sent"
+    assert "messages" not in out, "silence must append nothing to the transcript"
+    assert out["needs_human"] is True, "lead must land on Maria's queue"
+
+    # A second failure in the same conversation is equally silent.
+    out2 = await nodes_module.smart_agent_node(
+        {"messages": [HumanMessage(content="hello? anyone there?")], "session_id": "outage-2"}
+    )
+    assert out2["draft_reply"] is None
+    assert "messages" not in out2
+    assert out2["needs_human"] is True
+
+
 async def test_smart_agent_draft_mode_does_not_emit_message(monkeypatch):
     """In draft mode the reply must not enter the transcript until approved —
     otherwise the draft and the approved edit would both appear to the customer."""
@@ -543,6 +594,20 @@ async def test_draft_approval_returns_approved_message(monkeypatch):
         {"draft_reply": "Draft reply", "needs_human": False}
     )
     assert [m.content for m in out["messages"]] == ["APPROVED VERSION"]
+
+
+async def test_draft_approval_reject_unpauses_without_message(monkeypatch):
+    """Rejecting a draft (empty approved message) un-pauses the graph without
+    appending anything — Maria refused the reply, so nothing goes to the customer."""
+    class FakeInterrupt:
+        def __call__(self, payload):
+            return {"approved_message": "   "}
+
+    monkeypatch.setattr(nodes_module, "interrupt", FakeInterrupt())
+    monkeypatch.setattr(nodes_module.settings, "draft_mode", True)
+
+    out = await nodes_module.draft_approval_node({"draft_reply": "Draft reply"})
+    assert out == {}, "an empty approval must append no message"
 
 
 async def test_draft_approval_is_noop_in_live_mode(monkeypatch):

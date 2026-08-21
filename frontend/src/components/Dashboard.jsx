@@ -4,9 +4,36 @@ import {
   setConversationHandled, 
   deleteAllConversations, 
   getConversationMessages, 
-  approveDraft 
+  approveDraft,
+  sendConversationMessage
 } from '../api.js'
-import { UserCircle2, CheckCircle, AlertCircle, MessageSquare, Trash2, X, Bell, Send } from 'lucide-react'
+import { UserCircle2, CheckCircle, AlertCircle, MessageSquare, Trash2, X, Bell, Send, MessageCircle, Phone, MapPin, Monitor, ShieldAlert } from 'lucide-react'
+
+function displayName(conv) {
+  return conv.full_name || 'Meta Customer'
+}
+
+function initials(name) {
+  return name
+    .split(' ')
+    .filter(Boolean)
+    .slice(0, 2)
+    .map(w => w[0].toUpperCase())
+    .join('') || '?'
+}
+
+function timeAgo(iso) {
+  if (!iso) return ''
+  const diff = Date.now() - new Date(iso).getTime()
+  const mins = Math.floor(diff / 60000)
+  if (mins < 1) return 'just now'
+  if (mins < 60) return `${mins}m ago`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `${hours}h ago`
+  const days = Math.floor(hours / 24)
+  if (days < 7) return `${days}d ago`
+  return new Date(iso).toLocaleDateString()
+}
 
 export default function Dashboard() {
   const [conversations, setConversations] = useState([])
@@ -14,9 +41,10 @@ export default function Dashboard() {
   const [error, setError] = useState(null)
   const [stats, setStats] = useState(null)
   
-  const [activeTab, setActiveTab] = useState('all') // all, qualified, followups
+  const [activeTab, setActiveTab] = useState('all') // all, qualified
   
   const [activeSessionId, setActiveSessionId] = useState(null)
+  const [activeConv, setActiveConv] = useState(null)
   const [transcript, setTranscript] = useState([])
   const [loadingTranscript, setLoadingTranscript] = useState(false)
 
@@ -24,6 +52,11 @@ export default function Dashboard() {
   const [draft, setDraft] = useState('')
   const [isPaused, setIsPaused] = useState(false)
   const [isApproving, setIsApproving] = useState(false)
+  const [isRejecting, setIsRejecting] = useState(false)
+
+  // Manual reply box (always available)
+  const [replyText, setReplyText] = useState('')
+  const [isSendingReply, setIsSendingReply] = useState(false)
 
   const fetchDashboardData = async () => {
     try {
@@ -47,6 +80,7 @@ export default function Dashboard() {
     try {
       await setConversationHandled(sessionId, !currentStatus)
       await fetchDashboardData()
+      if (activeSessionId === sessionId) setActiveConv(prev => prev ? { ...prev, handled: !currentStatus } : prev)
     } catch (err) {
       alert("Failed to update status")
     }
@@ -65,11 +99,14 @@ export default function Dashboard() {
   }
 
   const handleViewTranscript = async (sessionId) => {
+    const conv = conversations.find(c => c.session_id === sessionId)
     setActiveSessionId(sessionId)
+    setActiveConv(conv || null)
     setLoadingTranscript(true)
     setTranscript([])
     setDraft('')
     setIsPaused(false)
+    setReplyText('')
     try {
       const data = await getConversationMessages(sessionId)
       setTranscript(data.messages || [])
@@ -85,12 +122,11 @@ export default function Dashboard() {
   }
 
   const handleApprove = async () => {
-    if (!activeSessionId || !draft) return
+    if (!activeSessionId || !draft.trim()) return
     setIsApproving(true)
     try {
-      await approveDraft(activeSessionId, draft)
-      // Optimistically update the UI
-      setTranscript(prev => [...prev, { role: 'agent', content: draft }])
+      await approveDraft(activeSessionId, draft.trim())
+      setTranscript(prev => [...prev, { role: 'agent', content: draft.trim() }])
       setIsPaused(false)
       setDraft('')
     } catch (err) {
@@ -100,13 +136,44 @@ export default function Dashboard() {
     }
   }
 
+  const handleReject = async () => {
+    if (!activeSessionId) return
+    setIsRejecting(true)
+    try {
+      await approveDraft(activeSessionId, '')
+      setIsPaused(false)
+      setDraft('')
+    } catch (err) {
+      alert("Failed to reject draft")
+    } finally {
+      setIsRejecting(false)
+    }
+  }
+
+  const handleSendReply = async () => {
+    const text = replyText.trim()
+    if (!activeSessionId || !text) return
+    setIsSendingReply(true)
+    try {
+      await sendConversationMessage(activeSessionId, text)
+      setTranscript(prev => [...prev, { role: 'agent', content: text }])
+      setReplyText('')
+      setIsPaused(false)
+      setDraft('')
+      fetchDashboardData()
+    } catch (err) {
+      alert("Failed to send message")
+    } finally {
+      setIsSendingReply(false)
+    }
+  }
+
   if (loading && conversations.length === 0) return <div className="dashboard-loading">Loading Dashboard...</div>
   if (error) return <div className="dashboard-error">Error: {error}</div>
 
   // Filters
   const allChats = conversations
   const qualifiedLeads = conversations.filter(c => c.needs_human && !c.handled)
-  const followUps = [] // Example for future implementation of scheduler queue
 
   return (
     <div className="dashboard-container">
@@ -116,15 +183,24 @@ export default function Dashboard() {
         <div className="dashboard-tabs">
             <button className={`tab-btn ${activeTab === 'all' ? 'active' : ''}`} onClick={() => setActiveTab('all')}>All Chats</button>
             <button className={`tab-btn ${activeTab === 'qualified' ? 'active' : ''}`} onClick={() => setActiveTab('qualified')}>
-                Qualified Leads {qualifiedLeads.length > 0 && <span className="badge">{qualifiedLeads.length}</span>}
+                Needs Attention {qualifiedLeads.length > 0 && <span className="badge">{qualifiedLeads.length}</span>}
             </button>
-            <button className={`tab-btn ${activeTab === 'followups' ? 'active' : ''}`} onClick={() => setActiveTab('followups')}>Follow-Ups Queue</button>
         </div>
 
         <button className="btn-delete-all" onClick={handleDeleteAll}>
           <Trash2 size={16} /> Delete All
         </button>
       </header>
+
+      {stats && (
+        <div className="dashboard-stats">
+          <div className="stat">Total {stats.total}</div>
+          <div className="stat">Active {stats.active}</div>
+          <div className="stat alert">Needs Attention {stats.needs_attention}</div>
+          <div className="stat">Handled {stats.handled}</div>
+          <div className="stat">Phone Collected {stats.with_phone_number}</div>
+        </div>
+      )}
 
       <div className="dashboard-content single-column">
         {activeTab === 'all' && (
@@ -133,18 +209,44 @@ export default function Dashboard() {
             <div className="conversation-list">
               {allChats.length === 0 ? <p className="empty-state">No chats found.</p> : null}
               {allChats.map(conv => (
-                <div key={conv.session_id} className="conversation-card">
+                <div key={conv.session_id} className={`conversation-card ${conv.needs_human && !conv.handled ? 'attention' : ''}`}>
                   <div className="card-header">
-                    <UserCircle2 size={24} color="#666" />
-                    <span className="session-id">{conv.session_id.substring(0, 8)}...</span>
-                    <span className="time">{new Date(conv.created_at).toLocaleTimeString()}</span>
+                    <div className="avatar">
+                      {initials(displayName(conv))}
+                    </div>
+                    <div className="card-name-wrap">
+                      <span className="customer-name">
+                        {displayName(conv)}
+                        {conv.needs_human && !conv.handled && (
+                          <span className="needs-human-dot" title="Needs attention" />
+                        )}
+                      </span>
+                      <span className="card-meta">
+                        <span className={`source-badge ${conv.source || 'web'}`}>
+                          {(conv.source || 'web') === 'meta' ? 'Meta' : 'Web'}
+                        </span>
+                        {conv.suburb && <span>· {conv.suburb}</span>}
+                      </span>
+                    </div>
+                    <span className="time">{timeAgo(conv.created_at)}</span>
                   </div>
-                  {conv.phone_number && <div className="lead-data phone">📞 {conv.phone_number}</div>}
-                  {conv.tv_sizes && <div className="lead-data">📺 {conv.tv_sizes.join(', ')}"</div>}
+                  {conv.last_customer_message && (
+                    <div className="last-message">“{conv.last_customer_message}”</div>
+                  )}
+                  <div className="lead-chips">
+                    {conv.phone_number && <span className="chip chip-phone"><Phone size={12} /> {conv.phone_number}</span>}
+                    {conv.tv_sizes && conv.tv_sizes.length > 0 && <span className="chip"><Monitor size={12} /> {conv.tv_sizes.join(', ')}"</span>}
+                    {conv.full_name && <span className="chip"><UserCircle2 size={12} /> {conv.full_name}</span>}
+                  </div>
                   <div className="card-actions">
                     <button onClick={() => handleViewTranscript(conv.session_id)} className="btn-view-chat">
                       <MessageSquare size={14} /> View Chat
                     </button>
+                    {conv.needs_human && !conv.handled && (
+                      <button onClick={() => handleToggleStatus(conv.session_id, conv.handled)} className="btn-mark-done">
+                        <CheckCircle size={16} /> Handled
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -154,24 +256,39 @@ export default function Dashboard() {
 
         {activeTab === 'qualified' && (
           <div className="dashboard-column needs-attention">
-            <h2>Qualified & Draft Approvals <AlertCircle size={20} color="#e53935" /></h2>
+            <h2>Needs Attention <AlertCircle size={20} color="#e53935" /></h2>
             <div className="conversation-list">
                {qualifiedLeads.length === 0 ? <p className="empty-state">No leads need attention right now. Great job!</p> : null}
                {qualifiedLeads.map(conv => (
                 <div key={conv.session_id} className="conversation-card attention">
                   <div className="card-header">
-                    <UserCircle2 size={24} color="#e53935" />
-                    <span className="session-id">{conv.session_id.substring(0, 8)}...</span>
-                    <span className="time">{new Date(conv.created_at).toLocaleTimeString()}</span>
+                    <div className="avatar avatar-alert">
+                      {initials(displayName(conv))}
+                    </div>
+                    <div className="card-name-wrap">
+                      <span className="customer-name">{displayName(conv)}</span>
+                      <span className="card-meta">
+                        <span className={`source-badge ${conv.source || 'web'}`}>
+                          {(conv.source || 'web') === 'meta' ? 'Meta' : 'Web'}
+                        </span>
+                        {conv.suburb && <span>· {conv.suburb}</span>}
+                      </span>
+                    </div>
+                    <span className="time">{timeAgo(conv.created_at)}</span>
                   </div>
                   <div className="handover-packet">
                     <strong>HANDOVER PACKET</strong><br/>
+                    {conv.full_name && <div>👤 {conv.full_name}</div>}
                     {conv.phone_number && <div>📞 {conv.phone_number}</div>}
-                    {conv.tv_sizes && <div>📺 {conv.tv_sizes.join(', ')}"</div>}
+                    {conv.tv_sizes && conv.tv_sizes.length > 0 && <div>📺 {conv.tv_sizes.join(', ')}"</div>}
+                    {conv.suburb && <div>📍 {conv.suburb}</div>}
                   </div>
+                  {conv.last_customer_message && (
+                    <div className="last-message">“{conv.last_customer_message}”</div>
+                  )}
                   <div className="card-actions">
                     <button onClick={() => handleViewTranscript(conv.session_id)} className="btn-view-chat">
-                      <MessageSquare size={14} /> View Chat / Edit Draft
+                      <MessageSquare size={14} /> View Chat / Reply
                     </button>
                     <button onClick={() => handleToggleStatus(conv.session_id, conv.handled)} className="btn-mark-done">
                       <CheckCircle size={16} /> Confirm Booking & Handled
@@ -182,15 +299,6 @@ export default function Dashboard() {
             </div>
           </div>
         )}
-
-        {activeTab === 'followups' && (
-          <div className="dashboard-column">
-            <h2>Automated Follow-Up Queue <Bell size={20} color="#f57c00" /></h2>
-            <div className="conversation-list">
-               <p className="empty-state">Scheduler is running. No follow-ups currently queued.</p>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Transcript Modal */}
@@ -198,7 +306,20 @@ export default function Dashboard() {
         <div className="modal-overlay" onClick={() => setActiveSessionId(null)}>
           <div className="modal-content" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>Chat Transcript & Draft Approval</h3>
+              <div className="modal-title-wrap">
+                <div className="avatar">
+                  {initials(displayName(activeConv || {}))}
+                </div>
+                <div>
+                  <h3>{displayName(activeConv || {})}</h3>
+                  <span className="card-meta">
+                    <span className={`source-badge ${(activeConv?.source) || 'web'}`}>
+                      {(activeConv?.source || 'web') === 'meta' ? 'Meta Messenger' : 'Web Chat'}
+                    </span>
+                    {activeConv?.suburb && <span> · {activeConv.suburb}</span>}
+                  </span>
+                </div>
+              </div>
               <button className="btn-close" onClick={() => setActiveSessionId(null)}><X size={20} /></button>
             </div>
             <div className="modal-body">
@@ -210,7 +331,6 @@ export default function Dashboard() {
                 <div className="transcript-messages">
                   {transcript.map((msg, idx) => (
                     <div key={idx} className={`transcript-msg ${msg.role}`}>
-                      <strong>{msg.role === 'agent' ? 'AI Agent' : 'Customer'}: </strong>
                       {msg.content}
                     </div>
                   ))}
@@ -220,25 +340,60 @@ export default function Dashboard() {
             
             {/* Draft Approval Area */}
             {isPaused && (
-              <div className="draft-approval-area" style={{ padding: '16px', borderTop: '2px solid #eee', background: '#fff9e6' }}>
-                <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#f59e0b', marginBottom: '12px' }}>
-                  <AlertCircle size={20} /> AI Draft Waiting Approval
+              <div className="draft-approval-area">
+                <h3 className="draft-title">
+                  <AlertCircle size={18} /> AI Draft Waiting Your Approval
                 </h3>
                 <textarea 
-                  style={{ width: '100%', minHeight: '100px', padding: '8px', marginBottom: '12px', borderRadius: '4px', border: '1px solid #ccc', boxSizing: 'border-box' }}
                   className="draft-edit-box"
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
-                  disabled={isApproving}
+                  disabled={isApproving || isRejecting}
+                  placeholder="Edit the AI's draft, or write a completely new message..."
                 />
-                <button 
-                  style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#0084ff', color: 'white', border: 'none', padding: '10px 16px', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}
-                  className="approve-btn" 
-                  onClick={handleApprove}
-                  disabled={isApproving || !draft}
-                >
-                  <Send size={16} /> {isApproving ? 'Sending...' : 'Approve & Send to Customer'}
-                </button>
+                <div className="draft-actions">
+                  <button 
+                    className="approve-btn" 
+                    onClick={handleApprove}
+                    disabled={isApproving || isRejecting || !draft.trim()}
+                  >
+                    <Send size={16} /> {isApproving ? 'Sending...' : 'Approve & Send'}
+                  </button>
+                  <button 
+                    className="reject-btn" 
+                    onClick={handleReject}
+                    disabled={isApproving || isRejecting}
+                  >
+                    <X size={16} /> {isRejecting ? 'Rejecting...' : 'Reject'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Manual reply box — always available */}
+            {!isPaused && (
+              <div className="manual-reply-area">
+                <h4 className="reply-title">
+                  <MessageCircle size={16} /> Reply to customer
+                </h4>
+                <div className="reply-row">
+                  <textarea
+                    className="reply-box"
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    disabled={isSendingReply}
+                    placeholder="Type a message and send it straight to the customer..."
+                    rows={2}
+                  />
+                  <button
+                    className="approve-btn"
+                    onClick={handleSendReply}
+                    disabled={isSendingReply || !replyText.trim()}
+                    title="Send now"
+                  >
+                    <Send size={16} /> {isSendingReply ? 'Sending...' : 'Send'}
+                  </button>
+                </div>
               </div>
             )}
           </div>

@@ -29,9 +29,17 @@ class Settings(BaseSettings):
     primary_model: str = "groq/llama-3.3-70b-versatile"
     fallback_model: str = "openai/gpt-4o-mini"
 
-    # The extraction node needs reliable structured output, not speed. It gets
-    # its own knob so we can point it at a stricter model than the chat path.
-    extraction_model: str = "openai/gpt-4o-mini"
+    # Second rung of the fallback chain, on the primary provider. When the
+    # primary model is rate-limited or down, try this before leaving Groq
+    # entirely. NOTE the model id keeps Groq's own "openai/" prefix.
+    secondary_fallback_model: str = "groq/openai/gpt-oss-120b"
+
+    # The extraction node needs reliable structured output, not speed. Groq's
+    # llama-3.3 emits string-typed values for JSON-schema (e.g. "[67]" for an
+    # int field) and its schema validation rejects them, so extraction must
+    # point at a model with native JSON-schema support — gpt-oss-120b.
+    extraction_model: str = "groq/openai/gpt-oss-120b"
+    extraction_fallback_model: str = "groq/openai/gpt-oss-20b"
 
     temperature: float = 0.3
     request_timeout: int = 30
@@ -58,10 +66,28 @@ class Settings(BaseSettings):
     # Phase 1 vs Phase 2 toggle for draft mode / approval interrupt
     draft_mode: bool = True
 
+    # --- Meta Messenger / Instagram --------------------------------------
+    # Webhook verify token: any string you invent. Meta echoes it back in the
+    # hub.challenge handshake, and we only proceed if it matches.
+    meta_verify_token: str = ""
+
+    # Page access token issued to your page's app. The webhook uses it to send
+    # replies (and the follow-up engine uses it for F1/F2/F3) via the Graph API.
+    meta_page_access_token: str = ""
+
+    # Optional app secret. When set, inbound webhooks are validated against the
+    # X-Hub-Signature-256 header, so only real Meta traffic reaches the graph.
+    meta_app_secret: str = ""
+
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        # "*" embeds the chat widget on any storefront (e.g. Shopify themes),
+        # where the origin is whatever domain the store runs on.
+        if "*" in origins:
+            return ["*"]
+        return origins
 
     @property
     def psycopg_url(self) -> str:

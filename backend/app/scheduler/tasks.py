@@ -7,6 +7,7 @@ AWST = timezone(timedelta(hours=8))
 from sqlalchemy import select
 from app.db.database import SessionLocal
 from app.db.models import Lead
+from app.meta.messenger import send_meta_message
 
 logger = logging.getLogger(__name__)
 
@@ -25,9 +26,12 @@ async def process_follow_ups():
 
     db = SessionLocal()
     try:
-        # Find leads that are due for a follow-up
+        # Find leads that are due for a follow-up. Meta-only: the widget has no
+        # outbound channel, so a Messenger/Instagram thread is the only place
+        # these nudges can actually be delivered.
         stale_leads = db.execute(
             select(Lead)
+            .where(Lead.source == "meta")
             .where(Lead.handled == False)
             .where(Lead.needs_human == False) # Don't follow up if Maria is talking to them
             .where(Lead.next_follow_up_at != None)
@@ -67,9 +71,17 @@ async def send_follow_up(lead: Lead, db):
 
     logger.info(f"Sending Follow-up F{count+1} for session {lead.session_id}")
 
-    # --- HERE IS WHERE YOU SEND THE MESSAGE VIA META API ---
-    # await send_meta_message(lead.session_id, msg)
-    
+    # --- SEND THE MESSAGE VIA THE META GRAPH API ---
+    sent = await send_meta_message(lead.session_id, msg)
+    if not sent:
+        # Don't burn the sequence on a message that never went out.
+        logger.warning(
+            "Follow-up F%d not delivered for session %s; not advancing",
+            count + 1,
+            lead.session_id,
+        )
+        return
+
     # --- UPDATE THE DATABASE ---
     lead.follow_up_count = count + 1
     if next_interval:

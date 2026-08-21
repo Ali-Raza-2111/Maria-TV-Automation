@@ -2,9 +2,10 @@ import logging
 
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.types import interrupt
+from langsmith.run_helpers import trace, traceable
 
 from app.agent.pricing_engine import calculate_quote
-from app.agent.prompts import LLM_UNAVAILABLE_MESSAGE, SMART_AGENT_SYSTEM_PROMPT
+from app.agent.prompts import SMART_AGENT_SYSTEM_PROMPT
 from app.agent.schemas import AgentAction, LeadExtraction
 from app.core.config import settings
 from app.core.llm import extract_structured, get_chat_model  # noqa: F401
@@ -12,12 +13,8 @@ from app.db.leads import upsert_lead
 
 logger = logging.getLogger(__name__)
 
-SMART_AGENT_FALLBACK_MESSAGE = (
-    "Thanks for reaching out! Could you please let us know what size TV "
-    "you are looking to mount and your suburb in Perth?"
-)
 
-
+@traceable(name="smart_agent_node", run_type="chain")
 async def smart_agent_node(state: dict) -> dict:
     """Unified LLM brain using Structured Outputs (AgentAction).
 
@@ -41,8 +38,10 @@ async def smart_agent_node(state: dict) -> dict:
     action: AgentAction | None = await extract_structured(AgentAction, full_messages)
 
     if not action:
-        # Extraction outage. We still have a session and a customer message,
-        # so queue it for Maria rather than silently dropping the lead.
+        # Extraction outage (API limit, model down, bad response). The customer
+        # gets NO reply at all — never a notice, never a canned question. The
+        # lead is queued for Maria (needs_human=True) and the endpoints keep
+        # quiet because draft_reply is None and no message is appended.
         logger.warning("Smart Agent extraction failed; escalating to human")
         upsert_lead(
             session_id,
@@ -51,8 +50,7 @@ async def smart_agent_node(state: dict) -> dict:
             last_customer_message=last_msg,
         )
         return {
-            "messages": [AIMessage(content=SMART_AGENT_FALLBACK_MESSAGE)],
-            "draft_reply": SMART_AGENT_FALLBACK_MESSAGE,
+            "draft_reply": None,
             "needs_human": True,
             "conversation_stage": "active",
         }
@@ -62,9 +60,20 @@ async def smart_agent_node(state: dict) -> dict:
     # Check if calculation is needed for pricing
     if action.ready_for_quote and action.tv_sizes:
         try:
-            total, breakdown = calculate_quote(
-                action.tv_sizes, bool(action.bracket_required)
-            )
+            with trace(
+                "pricing_engine",
+                run_type="tool",
+                inputs={
+                    "tv_sizes": action.tv_sizes,
+                    "bracket_required": bool(action.bracket_required),
+                },
+            ) as run:
+                total, breakdown = calculate_quote(
+                    action.tv_sizes, bool(action.bracket_required)
+                )
+                # The itemised breakdown is the deterministic figure the output
+                # rails trust — surface it on the span for auditing the price.
+                run.add_outputs({"total": total, "breakdown": breakdown})
             quote_text = (
                 "Here is your exact quote:\n\n"
                 f"{breakdown}\n\n"
@@ -110,6 +119,7 @@ async def smart_agent_node(state: dict) -> dict:
     }
 
 
+@traceable(name="draft_approval_node", run_type="chain")
 async def draft_approval_node(state: dict) -> dict:
     """Interruption node for Draft Mode.
 
@@ -136,6 +146,10 @@ async def draft_approval_node(state: dict) -> dict:
         # When resumed, the approved message is the reply that gets delivered.
         if isinstance(approval_data, dict) and "approved_message" in approval_data:
             approved_msg = approval_data["approved_message"]
+            # An empty approval means Maria rejected the draft — un-pause the
+            # graph without appending anything to the transcript.
+            if not (approved_msg or "").strip():
+                return {}
             return {"messages": [AIMessage(content=approved_msg)]}
 
     return {}

@@ -17,20 +17,21 @@ export default function ChatBot({ sessionId }) {
   const [isSending, setIsSending] = useState(false)
   const [handedOff, setHandedOff] = useState(false)
   const [error, setError] = useState(null)
-  // In draft mode the reply pauses for Maria's approval; the widget polls until
-  // the approved message lands in the transcript.
-  const [pendingPlaceholder, setPendingPlaceholder] = useState(null)
+  // In draft mode the turn pauses for Maria's approval; the widget polls until
+  // the approved message lands in the transcript. No placeholder text is ever
+  // shown — the customer sees only a typing cue until Maria approves.
+  const [awaitingApproval, setAwaitingApproval] = useState(false)
 
   const inFlight = useRef(false)
   const endRef = useRef(null)
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages.length, isSending])
+  }, [messages.length, isSending, awaitingApproval])
 
   // Poll for the approved draft reply once the turn is paused for approval.
   useEffect(() => {
-    if (!pendingPlaceholder) return
+    if (!awaitingApproval) return
 
     let cancelled = false
     const timer = setInterval(async () => {
@@ -44,20 +45,17 @@ export default function ChatBot({ sessionId }) {
 
         if (!data.is_paused) {
           setMessages((prev) => {
-            // Drop the placeholder, then append any agent messages we haven't
-            // rendered yet (dedupe by content).
-            const withoutPlaceholder = prev.filter(
-              (m) => !(m.role === 'assistant' && m.content === pendingPlaceholder)
-            )
+            // Append any agent messages we haven't rendered yet (dedupe by
+            // content) — this is the approved reply Maria sent.
             const known = new Set(
-              withoutPlaceholder.filter((m) => m.role === 'assistant').map((m) => m.content)
+              prev.filter((m) => m.role === 'assistant').map((m) => m.content)
             )
             const fresh = (data.messages || [])
               .filter((m) => m.role === 'agent' && !known.has(m.content))
               .map((m) => ({ role: 'assistant', content: m.content }))
-            return [...withoutPlaceholder, ...fresh]
+            return fresh.length ? [...prev, ...fresh] : prev
           })
-          setPendingPlaceholder(null)
+          setAwaitingApproval(false)
           clearInterval(timer)
         }
       } catch {
@@ -69,7 +67,7 @@ export default function ChatBot({ sessionId }) {
       cancelled = true
       clearInterval(timer)
     }
-  }, [pendingPlaceholder, sessionId])
+  }, [awaitingApproval, sessionId])
 
   const handleSend = useCallback(async (event) => {
     event?.preventDefault()
@@ -86,9 +84,16 @@ export default function ChatBot({ sessionId }) {
     try {
       const data = await sendMessage({ sessionId, message: text })
 
+      // An empty reply means the agent deliberately stayed quiet this turn
+      // (draft mode pausing for Maria's approval, or an outage) — don't render
+      // a bubble. In draft mode nothing is shown until Maria approves.
+      const replyBubble = data.reply
+        ? [{ role: 'assistant', content: data.reply }]
+        : []
+
       setMessages((prev) => [
         ...prev,
-        { role: 'assistant', content: data.reply },
+        ...replyBubble,
         ...(data.needs_human_handoff
           ? [{ role: 'system', content: HANDOFF_NOTICE }]
           : []),
@@ -96,10 +101,10 @@ export default function ChatBot({ sessionId }) {
 
       if (data.needs_human_handoff) setHandedOff(true)
 
-      // Draft mode: the reply is a placeholder while Maria approves the real
-      // one. Poll until the approved message appears.
+      // Draft mode: the turn pauses for Maria's approval. Poll until the
+      // approved message lands in the transcript — never show a placeholder.
       if (data.is_paused && !data.blocked) {
-        setPendingPlaceholder(data.reply)
+        setAwaitingApproval(true)
       }
     } catch (err) {
       const message =
@@ -143,7 +148,7 @@ export default function ChatBot({ sessionId }) {
           </div>
         ))}
 
-        {isSending && (
+        {(isSending || awaitingApproval) && !handedOff && (
           <div className="msg-wrapper assistant typing">
              <div className="msg-avatar">
                <UserCircle2 size={28} color="#ccc" />

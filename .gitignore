@@ -15,3 +15,6 @@ service-account*.json
 .idea/
 .vscode/
 .DS_Store
+
+# Local tool binaries (auto-downloaded by start_all.py)
+.tools/
