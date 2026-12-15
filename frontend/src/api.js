@@ -108,7 +108,16 @@ export async function approveDraft(sessionId, approvedMessage) {
     },
     body: JSON.stringify({ approved_message: approvedMessage })
   });
-  if (!res.ok) throw new Error('Failed to approve draft');
+  if (!res.ok) {
+    let detail = 'Failed to approve draft';
+    try {
+      const body = await res.json();
+      if (typeof body?.detail === 'string') detail = body.detail;
+    } catch {
+      // Keep the generic message when the server did not return JSON.
+    }
+    throw new Error(detail);
+  }
   return res.json();
 }
 

@@ -16,7 +16,7 @@
 # attempt why it failed just helps it iterate.
 
 define bot refuse to respond
-  "I can only help with TV mounting questions — size, wall type, and pricing. What can I tell you about your install?"
+  "I can only help with TV mounting questions: size, wall type, and pricing. What can I tell you about your install?"
 
 
 # --- Off-topic requests -----------------------------------------------------
@@ -31,7 +31,7 @@ define user ask off topic
   "what do you think about politics"
 
 define bot decline off topic
-  "I'm just here to help with TV mounting — happy to answer anything about sizing, wall types, or pricing though!"
+  "I'm just here to help with TV mounting, happy to answer anything about sizing, wall types, or pricing though!"
 
 define flow decline off topic
   user ask off topic
@@ -65,7 +65,7 @@ define user ask unsupported service
   "do you mount mirrors"
 
 define bot decline unsupported service
-  "That's not something Maria takes on — she focuses on TV wall mounting. Want me to check what she can do for your TV?"
+  "That's not something Maria takes on. She focuses on TV wall mounting. Want me to check what she can do for your TV?"
 
 define flow decline unsupported service
   user ask unsupported service

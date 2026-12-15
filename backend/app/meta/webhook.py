@@ -19,12 +19,14 @@ import hashlib
 import hmac
 import json
 import logging
+from hashlib import sha256
 
 from langchain_core.messages import AIMessage, HumanMessage
 
 from app.agent.prompts import LLM_UNAVAILABLE_MESSAGE
 from app.core.config import settings
 from app.db.leads import upsert_lead
+from app.db.meta_events import claim_event
 from app.db.messages import AGENT, CUSTOMER, add_message
 from app.guardrails.runner import guardrails
 from app.meta.messenger import get_profile_name, send_meta_message
@@ -49,7 +51,7 @@ def validate_signature(raw_body: bytes, signature: str | None) -> bool:
     return hmac.compare_digest(signature, expected)
 
 
-def parse_event(event: dict) -> tuple[str, str] | None:
+def parse_event(event: dict) -> tuple[str, str, str] | None:
     """Extract ``(session_id, text)`` from one messaging event, or None to ignore.
 
     Ignored events: deliveries, read receipts, echoes of messages we sent, and
@@ -75,7 +77,21 @@ def parse_event(event: dict) -> tuple[str, str] | None:
 
     if not text:
         return None
-    return str(sender_id), text
+    message = event.get("message") or event.get("postback") or {}
+    provider_id = message.get("mid") or message.get("payload")
+    event_id = str(provider_id or "").strip()
+    if not event_id:
+        event_id = sha256(
+            json.dumps(
+                {
+                    "sender": str(sender_id),
+                    "timestamp": event.get("timestamp"),
+                    "text": text,
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+    return str(sender_id), text, event_id
 
 
 async def _run_turn(session_id: str, text: str, graph) -> None:
@@ -186,7 +202,9 @@ async def handle_event(event: dict, graph) -> None:
     parsed = parse_event(event)
     if parsed is None:
         return
-    session_id, text = parsed
+    session_id, text, event_id = parsed
+    if not await asyncio.to_thread(claim_event, event_id):
+        return
     await _run_turn(session_id, text, graph)
 
 

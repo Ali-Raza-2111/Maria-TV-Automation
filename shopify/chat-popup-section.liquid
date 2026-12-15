@@ -1,0 +1,227 @@
+{% comment %}
+  The Hangmaster — Chat Popup (Shopify theme section)
+
+  Behaves exactly like the Meta Messenger flow:
+    1. Customer sends a message -> POST {Backend URL}/chat
+    2. In Draft Mode the bot stays SILENT (a typing cue only) while the
+       reply waits for Maria's approval on the dashboard
+    3. This widget polls GET {Base}/chat/{session_id}/poll every 3s and
+       renders the approved / manually-sent message the moment it lands
+
+  Install:
+    1. Shopify Admin -> Online Store -> Themes -> Edit code
+    2. Sections -> Add a new section named "chat-popup" (or open your
+       existing Chat Popup section) and replace ALL of its content with
+       this file
+    3. In the theme customizer select the Chat Popup section and paste your
+       tunnel URL + /chat into "Python Backend URL", e.g.
+       https://your-tunnel.trycloudflare.com/chat
+    4. Re-paste after every `python start_all.py` (the tunnel URL changes)
+{% endcomment %}
+
+<div id="hc-root-{{ section.id }}" class="hc-root" data-backend="{{ section.settings.backend_url }}">
+  <button id="hc-bubble-{{ section.id }}" class="hc-bubble" aria-label="Open chat">
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+      <path d="M12 3C7.03 3 3 6.58 3 11c0 2.09.9 4 2.38 5.42-.17 1.31-.68 2.47-1.55 3.28-.2.19-.06.53.22.51 1.88-.13 3.5-.8 4.68-1.62 1 .29 2.1.41 3.27.41 4.97 0 9-3.58 9-8s-4.03-8-9-8z" fill="currentColor"/>
+    </svg>
+  </button>
+
+  <div id="hc-panel-{{ section.id }}" class="hc-panel hc-hidden" role="dialog" aria-label="Chat with us">
+    <div class="hc-head">
+      <div>
+        <div class="hc-title">{{ section.settings.header_title }}</div>
+        <div class="hc-sub">{{ section.settings.header_subtitle }}</div>
+      </div>
+      <button id="hc-close-{{ section.id }}" class="hc-close" aria-label="Close chat">&times;</button>
+    </div>
+    <div id="hc-msgs-{{ section.id }}" class="hc-msgs"></div>
+    <div id="hc-typing-{{ section.id }}" class="hc-typing hc-hidden"><span></span><span></span><span></span></div>
+    <form id="hc-form-{{ section.id }}" class="hc-form">
+      <input id="hc-input-{{ section.id }}" class="hc-input" type="text" placeholder="{{ section.settings.input_placeholder }}" autocomplete="off" />
+      <button class="hc-send" type="submit">Send</button>
+    </form>
+  </div>
+</div>
+
+<style>
+  .hc-root { position: fixed; right: 20px; bottom: 20px; z-index: 9999; font-family: inherit; }
+  .hc-bubble {
+    width: 60px; height: 60px; border-radius: 50%; border: none; cursor: pointer;
+    background: {{ section.settings.brand_color }}; color: #fff;
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 6px 18px rgba(0,0,0,.25); margin-left: auto;
+  }
+  .hc-panel {
+    width: 340px; max-width: calc(100vw - 32px); height: 460px; max-height: 70vh;
+    background: #fff; border-radius: 14px; overflow: hidden;
+    box-shadow: 0 12px 40px rgba(0,0,0,.28);
+    display: flex; flex-direction: column; margin-bottom: 12px;
+  }
+  .hc-hidden { display: none !important; }
+  .hc-head {
+    background: {{ section.settings.brand_color }}; color: #fff; padding: 14px 16px;
+    display: flex; justify-content: space-between; align-items: flex-start;
+  }
+  .hc-title { font-weight: 700; font-size: 15px; }
+  .hc-sub { font-size: 12px; opacity: .85; margin-top: 2px; }
+  .hc-close { background: none; border: none; color: #fff; font-size: 22px; cursor: pointer; line-height: 1; }
+  .hc-msgs { flex: 1; overflow-y: auto; padding: 12px; background: #f7f7f8; display: flex; flex-direction: column; gap: 8px; }
+  .hc-msg { max-width: 82%; padding: 9px 12px; border-radius: 12px; font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-wrap: break-word; }
+  .hc-agent { background: #fff; color: #1c1c1e; border: 1px solid #e6e6e8; align-self: flex-start; border-bottom-left-radius: 4px; }
+  .hc-customer { background: {{ section.settings.brand_color }}; color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
+  .hc-typing { display: flex; gap: 4px; padding: 0 14px 8px; background: #f7f7f8; }
+  .hc-typing span { width: 7px; height: 7px; border-radius: 50%; background: #b9b9c0; animation: hc-blink 1.2s infinite; }
+  .hc-typing span:nth-child(2) { animation-delay: .2s; }
+  .hc-typing span:nth-child(3) { animation-delay: .4s; }
+  @keyframes hc-blink { 0%,80%,100% { opacity:.3 } 40% { opacity:1 } }
+  .hc-form { display: flex; gap: 8px; padding: 10px; border-top: 1px solid #ececee; background: #fff; }
+  .hc-input { flex: 1; border: 1px solid #d9d9de; border-radius: 10px; padding: 10px 12px; font-size: 14px; outline: none; }
+  .hc-input:focus { border-color: {{ section.settings.brand_color }}; }
+  .hc-send { border: none; border-radius: 10px; padding: 10px 16px; cursor: pointer; background: {{ section.settings.brand_color }}; color: #fff; font-weight: 600; }
+</style>
+
+<script>
+  (function () {
+    var root = document.getElementById('hc-root-{{ section.id }}');
+    var panel = document.getElementById('hc-panel-{{ section.id }}');
+    var msgsEl = document.getElementById('hc-msgs-{{ section.id }}');
+    var typingEl = document.getElementById('hc-typing-{{ section.id }}');
+    var form = document.getElementById('hc-form-{{ section.id }}');
+    var input = document.getElementById('hc-input-{{ section.id }}');
+
+    var BACKEND = (root.dataset.backend || '').trim().replace(/\/+$/, '');
+    var CHAT_URL = BACKEND.endsWith('/chat') ? BACKEND : BACKEND + '/chat';
+    var BASE = CHAT_URL.replace(/\/chat$/, '');
+    var SESSION_KEY = 'hangmaster_session_id';
+    var POLL_MS = 3000;
+
+    var sessionId = null;
+    var renderedCount = 0;
+    var pollTimer = null;
+
+    function getSessionId() {
+      var existing = localStorage.getItem(SESSION_KEY);
+      if (existing) return existing;
+      var id = (crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : 'sess-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+      localStorage.setItem(SESSION_KEY, id);
+      return id;
+    }
+
+    function el(tag, cls, text) {
+      var node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text != null) node.textContent = text;
+      return node;
+    }
+
+    function setTyping(on) {
+      typingEl.classList.toggle('hc-hidden', !on);
+      if (on) msgsEl.scrollTop = msgsEl.scrollHeight;
+    }
+
+    function renderMessages(messages) {
+      if (messages.length < renderedCount) {
+        msgsEl.innerHTML = '';
+        renderedCount = 0;
+      }
+      for (var i = renderedCount; i < messages.length; i++) {
+        var m = messages[i];
+        var cls = m.role === 'agent' ? 'hc-msg hc-agent' : 'hc-msg hc-customer';
+        msgsEl.appendChild(el('div', cls, m.content));
+      }
+      renderedCount = messages.length;
+      msgsEl.scrollTop = msgsEl.scrollHeight;
+    }
+
+    function refreshTranscript() {
+      return fetch(BASE + '/chat/' + sessionId + '/poll')
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (!data) return null;
+          renderMessages(data.messages || []);
+          if (!data.is_paused) setTyping(false);
+          return data;
+        })
+        .catch(function () { return null; });
+    }
+
+    function startPolling() {
+      if (pollTimer) return;
+      refreshTranscript();
+      pollTimer = setInterval(refreshTranscript, POLL_MS);
+    }
+
+    function send(text) {
+      setTyping(true);
+      // No local echo here: /chat persists the customer message before the
+      // agent even starts, so the transcript poll shows it — echoing locally
+      // too made every message appear twice.
+      setTimeout(refreshTranscript, 500);
+      fetch(CHAT_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: text, session_id: sessionId })
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data && data.session_id) sessionId = data.session_id;
+          startPolling();
+          if (data && data.is_paused) {
+            // Draft Mode: stay silent, Maria will approve a reply on the
+            // dashboard — polling delivers it the moment it lands.
+          } else {
+            setTyping(false);
+            refreshTranscript();
+          }
+        })
+        .catch(function () {
+          setTyping(false);
+          msgsEl.appendChild(el('div', 'hc-msg hc-agent', 'Sorry — connection problem. Please try again.'));
+          msgsEl.scrollTop = msgsEl.scrollHeight;
+        });
+    }
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      send(text);
+    });
+
+    document.getElementById('hc-bubble-{{ section.id }}').addEventListener('click', function () {
+      panel.classList.toggle('hc-hidden');
+      if (!panel.classList.contains('hc-hidden')) {
+        startPolling();
+        input.focus();
+      }
+    });
+
+    document.getElementById('hc-close-{{ section.id }}').addEventListener('click', function () {
+      panel.classList.add('hc-hidden');
+    });
+
+    sessionId = getSessionId();
+  })();
+</script>
+
+{% schema %}
+{
+  "name": "Chat Popup",
+  "settings": [
+    {
+      "type": "text",
+      "id": "backend_url",
+      "label": "Python Backend URL",
+      "info": "Your tunnel URL ending in /chat. Changes on every start_all.py run."
+    },
+    { "type": "text", "id": "header_title", "label": "Header title", "default": "The Hangmaster" },
+    { "type": "text", "id": "header_subtitle", "label": "Header subtitle", "default": "We usually reply within minutes" },
+    { "type": "text", "id": "input_placeholder", "label": "Input placeholder", "default": "Type your message..." },
+    { "type": "color", "id": "brand_color", "label": "Brand colour", "default": "#0f766e" }
+  ],
+  "presets": [{ "name": "Chat Popup" }]
+}
+{% endschema %}

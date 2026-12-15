@@ -1,7 +1,7 @@
-"""Deterministic Pricing Engine for The Hangmaster."""
+"""Deterministic Pricing Engine for The xyz."""
 
 def calculate_quote(tv_sizes: list[int], needs_bracket: bool, add_ons: list[str] = None) -> tuple[float, str]:
-    """Calculates exact pricing based on Hangmaster rules.
+    """Calculates exact pricing based on xyz rules.
     
     Returns a tuple of (total_price, breakdown_string).
     """

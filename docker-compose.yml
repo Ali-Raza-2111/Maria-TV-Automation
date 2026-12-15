@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: maria-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: Maria_Assistant
+    ports:
+      - "5432:5432"
+    volumes:
+      - maria-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d Maria_Assistant"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  maria-postgres-data:

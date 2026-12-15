@@ -178,7 +178,7 @@ export default function Dashboard() {
   return (
     <div className="dashboard-container">
       <header className="dashboard-header">
-        <h1>Maria's Dashboard <span className="title-sub">The Hangmaster AI</span></h1>
+        <h1>AI Dashboard <span className="title-sub">The xyz AI</span></h1>
         
         <div className="dashboard-tabs">
             <button className={`tab-btn ${activeTab === 'all' ? 'active' : ''}`} onClick={() => setActiveTab('all')}>All Chats</button>

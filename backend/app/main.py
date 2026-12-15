@@ -411,7 +411,31 @@ async def approve_draft(session_id: str, request: ApproveDraftRequest) -> dict[s
     # Check if it's actually waiting for approval
     current_state = await graph.aget_state(config)
     if not current_state.next or "draft_approval" not in current_state.next:
-        raise HTTPException(status_code=400, detail="This conversation is not waiting for draft approval.")
+        approved_text = (request.approved_message or "").strip()
+        transcript = await asyncio.to_thread(list_messages, session_id)
+        if any(
+            row.role == AGENT and row.content == approved_text
+            for row in transcript
+        ):
+            return {"status": "approved", "session_id": session_id}
+
+        # A duplicate Meta delivery can cause the graph to finish while its
+        # draft is still visible in state. Deliver the explicitly approved
+        # text once rather than making Maria approve it again.
+        draft = (current_state.values.get("draft_reply") or "").strip()
+        if draft and approved_text:
+            await asyncio.to_thread(add_message, session_id, AGENT, approved_text)
+            lead = await asyncio.to_thread(get_lead, session_id)
+            if lead is not None and lead.source == "meta":
+                await send_meta_message(session_id, approved_text)
+            logger.info("Delivered completed draft for session %s", session_id)
+            return {"status": "approved", "session_id": session_id}
+
+        raise HTTPException(
+            status_code=400,
+            detail="This conversation is no longer waiting for draft approval. "
+            "Use Maria's manual reply box for a new message.",
+        )
 
     # Blank approval = Maria rejected the draft. Resume (un-pause) the graph
     # without sending anything to the customer.
@@ -575,5 +599,9 @@ async def meta_webhook(request: Request) -> dict[str, str]:
     if graph is None:
         raise HTTPException(status_code=503, detail="Agent is still starting up.")
 
-    await process_meta_payload(payload, graph)
+    # A Meta webhook must be acknowledged quickly. Processing the LLM turn
+    # inline can exceed Meta's acknowledgement window, causing Meta to retry
+    # the same event. Durable event-id claiming in webhook.py makes retries
+    # harmless, while this task lets the first delivery return immediately.
+    asyncio.create_task(process_meta_payload(payload, graph))
     return {"status": "ok"}

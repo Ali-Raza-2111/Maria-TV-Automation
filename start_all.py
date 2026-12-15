@@ -7,7 +7,7 @@ Meta webhook callback URL with the live (per-run) tunnel URL, subscribes the
 page, and verifies the whole chain end to end.
 
 Usage:
-    python start_all.py          # full start + Meta setup + verification
+    python start_all.py          # start database, servers and Cloudflare tunnel
     python start_all.py stop     # stop all servers
 """
 
@@ -29,6 +29,11 @@ LOG_DIR = "/tmp/opencode"
 BACKEND_LOG = os.path.join(LOG_DIR, "uvicorn.log")
 TUNNEL_LOG = os.path.join(LOG_DIR, "cloudflared.log")
 FRONTEND_LOG = os.path.join(LOG_DIR, "vite.log")
+COMPOSE_FILE = os.path.join(ROOT, "docker-compose.yml")
+DATABASE_URL = (
+    "postgresql://" + "postgres:postgres@" + "localhost:5432/Maria_Assistant"
+)
+DATABASE_URL = "postgresql://postgres:postgres@localhost:5432/Maria_Assistant"
 # /tmp gets cleaned on reboot, so the binary lives in the project (gitignored).
 CLOUDFLARED_DIR = os.path.join(ROOT, ".tools")
 CLOUDFLARED = os.path.join(CLOUDFLARED_DIR, "cloudflared")
@@ -68,6 +73,64 @@ def stop_all():
     time.sleep(2)
 
 
+def ensure_database():
+    """Start the local PostgreSQL container without deleting its data volume."""
+    if not os.path.exists(COMPOSE_FILE):
+        raise SystemExit(f"Database configuration is missing: {COMPOSE_FILE}")
+    try:
+        docker_info = subprocess.run(
+            ["docker", "info"], capture_output=True, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        docker_info = None
+    if docker_info is None or docker_info.returncode != 0:
+        raise SystemExit(
+            "Docker is installed but its daemon is not running. "
+            "Start Docker Desktop/Docker Engine and run this command again."
+        )
+
+    try:
+        result = subprocess.run(
+            ["docker", "compose", "-f", COMPOSE_FILE, "up", "-d", "postgres"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit("Timed out while starting the PostgreSQL Docker container.")
+    if result.returncode != 0:
+        raise SystemExit(f"Could not start PostgreSQL container:\n{result.stderr.strip()}")
+
+    log("PostgreSQL container started (persistent volume: maria-postgres-data)")
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        ready = subprocess.run(
+            [
+                "docker",
+                "compose",
+                "-f",
+                COMPOSE_FILE,
+                "exec",
+                "-T",
+                "postgres",
+                "pg_isready",
+                "-U",
+                "postgres",
+                "-d",
+                "Maria_Assistant",
+            ],
+            capture_output=True,
+        )
+        if ready.returncode == 0:
+            log("PostgreSQL is ready")
+            return
+        time.sleep(2)
+    raise SystemExit(
+        "PostgreSQL container started but did not become ready within 60 seconds. "
+        "Check `docker compose -f docker-compose.yml logs postgres`."
+    )
+
+
 def ensure_cloudflared():
     """Download the cloudflared binary if it isn't already in .tools/."""
     if os.path.exists(CLOUDFLARED):
@@ -102,7 +165,8 @@ def wait_port_free(port, timeout=15):
     log(f"Port {port} still busy after {timeout}s; continuing anyway.")
 
 
-def start(name, cmd, logfile, cwd):
+def start(name, cmd, logfile, cwd, env=None):
+    os.makedirs(os.path.dirname(logfile), exist_ok=True)
     with open(logfile, "w") as lf:
         proc = subprocess.Popen(
             cmd,
@@ -111,6 +175,7 @@ def start(name, cmd, logfile, cwd):
             stdout=lf,
             stderr=lf,
             start_new_session=True,
+            env=env,
         )
     log(f"{name} started (pid {proc.pid}) -> log: {logfile}")
     return proc
@@ -231,23 +296,50 @@ def main():
         return
 
     env = load_env()
+    # The launcher owns the local Docker database credentials. This prevents
+    # an older DATABASE_URL in backend/.env from targeting the same port with
+    # a different password.
+    env["DATABASE_URL"] = DATABASE_URL
     page_token = env.get("META_PAGE_ACCESS_TOKEN", "")
     verify_token = env.get("META_VERIFY_TOKEN", "")
     app_secret = env.get("META_APP_SECRET", "")
-    if not (page_token and verify_token and app_secret):
-        raise SystemExit("Missing META_PAGE_ACCESS_TOKEN / META_VERIFY_TOKEN / META_APP_SECRET in backend/.env")
-    if not os.path.exists(os.path.join(BACKEND_DIR, ".venv")):
-        raise SystemExit("backend/.venv missing. Create it first (uv venv / uv pip install).")
+    python = os.path.join(BACKEND_DIR, ".venv", "bin", "python")
+    if not os.path.exists(python):
+        raise SystemExit(
+            "backend/.venv is missing. Create it first with "
+            "`uv venv --python 3.12` and install the backend requirements."
+        )
+    try:
+        subprocess.run(
+            [python, "--version"],
+            check=True,
+            capture_output=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit(
+            "backend/.venv is invalid. Recreate it with "
+            "`rm -rf backend/.venv && uv venv --python 3.12`, then install "
+            "the backend requirements."
+        )
 
+    ensure_database()
     ensure_cloudflared()
 
     stop_all()
     wait_port_free(8000)
     wait_port_free(5173)
 
-    python = os.path.join(BACKEND_DIR, ".venv", "bin", "python")
+    backend_env = os.environ.copy()
+    backend_env.update(env)
 
-    start("Backend", [python, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"], BACKEND_LOG, BACKEND_DIR)
+    start(
+        "Backend",
+        [python, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"],
+        BACKEND_LOG,
+        BACKEND_DIR,
+        backend_env,
+    )
     wait_http("http://localhost:8000/health", 90, "Backend healthy")
 
     tunnel = start_tunnel_and_wait()
@@ -256,60 +348,41 @@ def main():
     wait_http("http://localhost:5173/", 60, "Frontend up")
 
     callback = f"{tunnel}/meta-webhook"
+    meta_configured = bool(page_token and verify_token and app_secret)
+    if meta_configured:
+        # Register (or refresh) the webhook callback URL on the app. Meta
+        # verifies the URL as part of this call.
+        def register_callback():
+            graph_call(
+                f"{GRAPH}/{APP_ID}/subscriptions",
+                {
+                    "object": "page",
+                    "callback_url": callback,
+                    "verify_token": verify_token,
+                    "fields": "messages,messaging_postbacks",
+                    "access_token": f"{APP_ID}|{app_secret}",
+                },
+                label="Register webhook callback",
+            )
 
-    # 1) Register (or refresh) the webhook callback URL on the app, using the
-    #    current tunnel URL. Meta verifies the URL as part of this call. Retry
-    #    a few times — Meta's DNS may lag the fresh subdomain for a moment.
-    def register_callback():
+        for attempt in range(1, 4):
+            try:
+                register_callback()
+                break
+            except urllib.error.HTTPError:
+                log(f"Registration failed; retrying in 15s (attempt {attempt}/3)")
+                time.sleep(15)
+
         graph_call(
-            f"{GRAPH}/{APP_ID}/subscriptions",
+            f"{GRAPH}/{PAGE_ID}/subscribed_apps",
             {
-                "object": "page",
-                "callback_url": callback,
-                "verify_token": verify_token,
-                "fields": "messages,messaging_postbacks",
-                "access_token": f"{APP_ID}|{app_secret}",
+                "subscribed_fields": "messages,messaging_postbacks",
+                "access_token": page_token,
             },
-            label="Register webhook callback",
+            label="Subscribe page",
         )
-
-    for attempt in range(1, 4):
-        try:
-            register_callback()
-            break
-        except urllib.error.HTTPError:
-            log(f"Registration failed; retrying in 15s (attempt {attempt}/3)")
-            time.sleep(15)
-
-    # 2) Subscribe the page so its messages flow to our webhook.
-    graph_call(
-        f"{GRAPH}/{PAGE_ID}/subscribed_apps",
-        {
-            "subscribed_fields": "messages,messaging_postbacks",
-            "access_token": page_token,
-        },
-        label="Subscribe page",
-    )
-
-    # 3) Verify the whole chain through the tunnel: Meta->tunnel->backend->echo.
-    #    Best-effort (Meta already verified the URL during registration).
-    verify_url = (
-        f"{callback}?hub.mode=subscribe"
-        f"&hub.verify_token={urllib.parse.quote(verify_token)}"
-        f"&hub.challenge=ready"
-    )
-    verified = False
-    for _ in range(10):
-        code, body = curl_public(verify_url, timeout=8)
-        if code == 200 and body.strip() == "ready":
-            verified = True
-            break
-        time.sleep(3)
-    if verified:
-        log("Tunnel webhook verification OK")
     else:
-        log(f"Warning: local verification got {code} {body[:60]!r} — non-fatal, "
-            "Meta already verified the callback during registration.")
+        log("Meta setup skipped (set all META_* values in backend/.env to enable it)")
 
     draft_mode = env.get("DRAFT_MODE", "").strip().lower()
     mode = "LIVE (replies go straight out)" if draft_mode == "false" else "DRAFT (Maria approves)"
@@ -320,6 +393,7 @@ def main():
     log(f"  Backend:    http://localhost:8000/health")
     log(f"  Tunnel:     {tunnel}")
     log(f"  Webhook:    {callback}")
+    log(f"  Meta:       {'configured' if meta_configured else 'not configured'}")
     log(f"  Mode:       {mode}")
     log("")
     log("SHOPIFY: paste this into the Chat Popup 'Python Backend URL' field")

@@ -90,3 +90,20 @@ class Message(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class MetaEvent(Base):
+    """Meta webhook ids already accepted by this application.
+
+    Meta retries webhook deliveries when processing takes too long or the
+    connection is interrupted. Keeping this key in Postgres makes handling
+    idempotent across both concurrent deliveries and server restarts.
+    """
+
+    __tablename__ = "meta_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )

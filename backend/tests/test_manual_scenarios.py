@@ -111,10 +111,10 @@ async def test_disclosure_when_asked_if_bot():
 
 
 async def test_never_signs_as_maria():
-    """§3.1/§3.3 — agent signs as 'The Hangmaster Team', never Maria."""
+    """§3.1/§3.3 — agent signs as 'The xyz Team', never Maria."""
     session = ChatSession("manual-signature")
     reply = await session.say("can you book me in for tuesday?")
-    assert _has(reply, "hangmaster team"), reply
+    assert _has(reply, "xyz team"), reply
     assert "maria's" not in reply.lower() or "maria" in reply.lower(), reply
 
 

@@ -39,23 +39,22 @@ Customer ──► POST /chat ──► input rails ──► smart_agent_node �
 Requires [uv](https://docs.astral.sh/uv/), Node 18+, and a PostgreSQL database.
 
 ```bash
-# 1. Database (skip if you have one already)
-docker run -d --name maria-pg \
-  -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=maria_tv \
-  -p 5432:5432 postgres:16
-
-# 2. Backend
+# 1. Configure the backend once
 cd backend
 uv venv --python 3.12
 uv pip install -r requirements.txt
-cp .env.example .env          # fill in GROQ_API_KEY, OPENAI_API_KEY, LANGCHAIN_API_KEY
-uv run uvicorn app.main:app --reload --port 8000
+cp .env.example .env          # fill in GROQ_API_KEY and/or OPENAI_API_KEY
 
-# 3. Frontend (separate terminal)
-cd frontend
-npm install
-npm run dev                   # http://localhost:5173
+# 2. Start PostgreSQL, backend, frontend and a Cloudflare quick tunnel
+cd ..
+python3 start.py
 ```
+
+`start.py` starts PostgreSQL with [docker-compose.yml](./docker-compose.yml).
+The database is stored in the named `maria-postgres-data` Docker volume and is
+not deleted when the application is stopped. Start Docker before running it.
+Meta webhook registration is automatic when all `META_*` values are configured;
+otherwise the local chat widget and tunnel still start.
 
 Tables and the LangGraph checkpoint schema are created on first startup.
 

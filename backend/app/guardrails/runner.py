@@ -73,7 +73,7 @@ _TOPICAL_REFUSALS = [
         ),
         "Apologies, but we don't install anything into the ceiling as our "
         "insurance doesn't cover it. We can install them directly onto your "
-        "wall instead — what size is your TV?",
+        "wall instead. What size is your TV?",
     ),
     (
         re.compile(
@@ -81,7 +81,7 @@ _TOPICAL_REFUSALS = [
             r"\bconceal\s+(the\s+)?cables?\b|\belectrical\s+work\b|\brewire\b|\bre[- ]?wiring\b",
             re.IGNORECASE,
         ),
-        "No, sorry — moving or adding power points is licensed electrical "
+        "No, sorry, moving or adding power points is licensed electrical "
         "work we can't do. What we can do is mount your TV neatly and tidy "
         "existing cables. What size is your TV?",
     ),
@@ -91,8 +91,8 @@ _TOPICAL_REFUSALS = [
             r"\b(make|build)\b.{0,15}\bframe\b|\bfabrication\b",
             re.IGNORECASE,
         ),
-        "The Hangmaster can definitely help with installing your items. "
-        "However, we're not able to custom-make a frame — that's outside what "
+        "The xyz can definitely help with installing your items. "
+        "However, we're not able to custom-make a frame, that's outside what "
         "we do.",
     ),
 ]
@@ -164,7 +164,7 @@ def _deterministic_output_check(text: str) -> Verdict:
         logger.warning("Output blocked: exact price without a range — %r", text[:200])
         return Verdict.block(
             "exact_price",
-            "Pricing depends on the TV and the wall — it's usually $100-$150 on "
+            "Pricing depends on the TV and the wall. It's usually $100-$150 on "
             "drywall and $150-$200 on brick. Maria confirms the exact price "
             "before any work starts. What size is your TV?",
         )
@@ -174,7 +174,7 @@ def _deterministic_output_check(text: str) -> Verdict:
             logger.warning("Output blocked: implied booking — %r", text[:200])
             return Verdict.block(
                 "implied_booking",
-                "I'll let Maria know you're interested — she handles all the "
+                "I'll let Maria know you're interested. She handles all the "
                 "scheduling and will reach out to lock in a time. What's the "
                 "best number for her to reach you?",
             )

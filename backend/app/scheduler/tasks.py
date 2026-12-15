@@ -58,7 +58,7 @@ async def send_follow_up(lead: Lead, db):
 
     if count == 0:
         # F1: +24H Soft Nudge
-        msg = f"Hi {lead.full_name or ''}, just checking in on your TV installation — did you manage to find the screen size? Once I have that I can give you an exact price straight away."
+        msg = f"Hi {lead.full_name or ''}, just checking in on your TV installation. Did you manage to find the screen size? Once I have that I can give you an exact price straight away."
         next_interval = timedelta(days=2) # F2 is +3 days from F1
     elif count == 1:
         # F2: +3D Value Message
@@ -66,7 +66,7 @@ async def send_follow_up(lead: Lead, db):
         next_interval = timedelta(days=4) # F3 is +7 days from original
     elif count == 2:
         # F3: +7D Final Close
-        msg = f"Hi {lead.full_name or ''}, I won't keep chasing — just wanted to leave the door open. Your quote still stands whenever you're ready. Have a great day!"
+        msg = f"Hi {lead.full_name or ''}, I won't keep chasing, just wanted to leave the door open. Your quote still stands whenever you're ready. Have a great day!"
         next_interval = None # Stop sequence
 
     logger.info(f"Sending Follow-up F{count+1} for session {lead.session_id}")
